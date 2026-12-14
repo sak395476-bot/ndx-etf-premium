@@ -11,7 +11,9 @@ A high premium means buyers on-exchange are paying well above the
 underlying basket value; QDII quota limits often push these premiums
 into double digits, so checking before buying matters.
 
-Data source: Eastmoney public quote API (push2.eastmoney.com).
+Data sources: Eastmoney public quote API (push2.eastmoney.com), with
+Tencent (qt.gtimg.cn) as an automatic fallback when Eastmoney is
+unreachable from the current network.
 Standard library only, Python 3.9+.
 
 Usage:
@@ -20,6 +22,7 @@ Usage:
     python3 ndx_premium.py --watch 30      # refresh every 30 seconds
     python3 ndx_premium.py --alert 10      # flag ETFs with premium >= 10%
     python3 ndx_premium.py --codes 513100,159941
+    python3 ndx_premium.py --source tencent   # force the Tencent source
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ DEFAULT_ETFS: dict[str, str] = {
     "159660": "纳指100ETF汇添富",
     "513870": "纳指ETF富国",
     "159501": "纳指ETF嘉实",
-    "513290": "纳斯达克100ETF景顺",
+    "513290": "纳指生物科技ETF汇添富",
     "159513": "纳斯达克100ETF大成",
     "159509": "纳指科技ETF景顺",
 }
@@ -54,6 +57,11 @@ API_URL = (
     "?fltt=2&fields=f2,f3,f12,f14,f441&secids={secids}"
 )
 # f2 = latest price, f3 = change %, f12 = code, f14 = name, f441 = IOPV
+
+TENCENT_URL = "https://qt.gtimg.cn/q={symbols}"
+# Tencent tilde-separated fields (0-based): 1=name, 2=code, 3=price,
+# 32=change %, 77=premium %, 78=IOPV. Verified 2026-12-14 against live
+# quotes: price / field78 - 1 reproduces field77 for all 13 default ETFs.
 
 
 def secid(code: str) -> str:
@@ -120,6 +128,57 @@ def fetch(codes: list[str], timeout: float = 10.0) -> list[Quote]:
     return parse_response(payload, DEFAULT_ETFS)
 
 
+def tencent_symbol(code: str) -> str:
+    """Tencent symbol: sh for Shanghai codes (5/6...), sz otherwise."""
+    return ("sh" if code[0] in "56" else "sz") + code
+
+
+def parse_tencent(text: str, names: dict[str, str]) -> list[Quote]:
+    quotes: list[Quote] = []
+    for line in text.strip().splitlines():
+        if '"' not in line:
+            continue
+        fields = line.split('"')[1].split("~")
+        if len(fields) <= 78:
+            continue
+        code = fields[2]
+        quotes.append(
+            Quote(
+                code=code,
+                name=fields[1] or names.get(code, code),
+                price=_as_float(fields[3]),
+                change_pct=_as_float(fields[32]),
+                iopv=_as_float(fields[78]),
+            )
+        )
+    return quotes
+
+
+def fetch_tencent(codes: list[str], timeout: float = 10.0) -> list[Quote]:
+    url = TENCENT_URL.format(symbols=",".join(tencent_symbol(c) for c in codes))
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (ndx-etf-premium)"}
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        text = response.read().decode("gbk", errors="replace")
+    quotes = parse_tencent(text, DEFAULT_ETFS)
+    if not quotes:
+        raise ValueError("Tencent returned no quotes")
+    return quotes
+
+
+def fetch_any(codes: list[str], source: str = "auto", timeout: float = 10.0) -> list[Quote]:
+    """Fetch from the chosen source; 'auto' falls back to Tencent."""
+    if source == "tencent":
+        return fetch_tencent(codes, timeout)
+    if source == "eastmoney":
+        return fetch(codes, timeout)
+    try:
+        return fetch(codes, timeout)
+    except Exception:
+        return fetch_tencent(codes, timeout)
+
+
 def render_table(quotes: list[Quote], alert_pct: float | None) -> str:
     rows = sorted(
         quotes,
@@ -155,6 +214,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="每隔 N 秒刷新")
     parser.add_argument("--alert", type=float, metavar="PCT", help="溢价达到该百分比时标记警告")
+    parser.add_argument(
+        "--source",
+        choices=["auto", "eastmoney", "tencent"],
+        default="auto",
+        help="数据源：auto 东财失败时自动切腾讯（默认）",
+    )
     args = parser.parse_args(argv)
 
     codes = (
@@ -165,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
 
     while True:
         try:
-            quotes = fetch(codes)
+            quotes = fetch_any(codes, args.source)
         except Exception as exc:  # network/API failure: report, don't crash-loop silently
             print(f"数据获取失败: {exc}", file=sys.stderr)
             if not args.watch:
