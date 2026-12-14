@@ -19,7 +19,30 @@ python3 ndx_premium.py --watch 30     # 每 30 秒刷新
 python3 ndx_premium.py --json         # JSON 输出，便于接入自己的脚本
 python3 ndx_premium.py --codes 513100,159941,513300
 python3 ndx_premium.py --source tencent   # 强制用腾讯源（默认 auto：东财失败自动切腾讯）
+python3 ndx_premium.py --theoretical      # 附加理论溢价估算（见下）
 ```
+
+## 理论溢价估算（--theoretical）
+
+IOPV 在美股休市时段基本停留在上一交易日口径，QDII 基金净值又滞后 1–2 个美股交易日公布，只看 IOPV 溢价容易误判。`--theoretical` 用最新公布净值、按净值日以来标的与汇率的变动滚动估算一个"理论净值"：
+
+```
+理论净值 = 最新净值 × (QQQ 最新价 / QQQ 在净值日的收盘价) × (USDCNY 现价 / USDCNY 昨收)
+理论溢价 = 现价 / 理论净值 − 1
+```
+
+表格会多出 `NAV(日期)`、`理论净值`、`理论溢价%` 三列，底部附 QQQ / USDCNY / 纳指期货（NQ，相对昨结算）作为隔夜行情参照；`--json` 同步输出 `nav`、`nav_date`、`fair_value`、`theoretical_premium_pct` 字段。单只基金净值取不到时该行显示 `n/a`，不影响其他行。
+
+数据来源：净值取东方财富基金接口（api.fund.eastmoney.com，各基金净值日期可能不同）；QQQ 日收盘、QQQ 最新价、USDCNY、NQ 期货取新浪行情（hq.sinajs.cn / stock.finance.sina.com.cn）。
+
+局限（重要）：
+
+- 用 QQQ 代理纳斯达克100 指数，与各基金实际持仓（纳指科技、生物科技等主题基金尤其）存在跟踪偏差；
+- 汇率用在岸 USDCNY 买入价与昨收之比，是近似口径，基金实际估值汇率（中间价/离岸）可能不同；
+- QQQ 最新价在美股盘前/盘后可能不更新，此时隔夜变动主要靠底部 NQ 期货参照，理论净值会低估隔夜涨幅；
+- 净值本身滞后且含申赎、费用等因素，理论净值只是估算，不构成投资建议。
+
+Theoretical premium (`--theoretical`): rolls the latest published NAV forward by QQQ and USDCNY moves since the NAV date to estimate fair value, since QDII NAVs lag 1–2 US sessions and IOPV is stale while the US market is closed. QQQ is only a proxy for the index, the FX leg uses onshore bid vs. prev close, and the QQQ print may be stale pre/post-market (NQ futures change is shown as context). Estimate only, not investment advice.
 
 输出示例（示意）：
 

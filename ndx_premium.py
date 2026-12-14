@@ -16,6 +16,18 @@ Tencent (qt.gtimg.cn) as an automatic fallback when Eastmoney is
 unreachable from the current network.
 Standard library only, Python 3.9+.
 
+With --theoretical, also estimate a fair value from the latest published
+NAV (QDII NAVs lag 1-2 US sessions) adjusted for the underlying and FX
+moves since the NAV date:
+
+    fair = NAV * (QQQ_latest / QQQ_close_on_NAV_date)
+               * (USDCNY_now / USDCNY_prev_close)
+    theoretical premium = price / fair - 1
+
+NAV from Eastmoney fund API, QQQ closes / latest / USDCNY / NQ futures
+from Sina. It is an estimate (QQQ proxies the index; see README), not
+investment advice.
+
 Usage:
     python3 ndx_premium.py                 # one-shot table, sorted by premium
     python3 ndx_premium.py --json          # machine-readable output
@@ -23,6 +35,7 @@ Usage:
     python3 ndx_premium.py --alert 10      # flag ETFs with premium >= 10%
     python3 ndx_premium.py --codes 513100,159941
     python3 ndx_premium.py --source tencent   # force the Tencent source
+    python3 ndx_premium.py --theoretical     # add theoretical premium columns
 """
 
 from __future__ import annotations
@@ -62,6 +75,25 @@ TENCENT_URL = "https://qt.gtimg.cn/q={symbols}"
 # Tencent tilde-separated fields (0-based): 1=name, 2=code, 3=price,
 # 32=change %, 77=premium %, 78=IOPV. Verified 2026-12-14 against live
 # quotes: price / field78 - 1 reproduces field77 for all 13 default ETFs.
+
+# --- Theoretical premium sources (all verified live 2026-12-14) ---
+NAV_URL = (
+    "https://api.fund.eastmoney.com/f10/lsjz"
+    "?fundCode={code}&pageIndex=1&pageSize=2"
+)
+# Data.LSJZList[0]: FSRQ = NAV date, DWJZ = unit NAV. NAV dates differ
+# per fund (513100 was 2026-12-10 on 2026-12-14 evening).
+QQQ_DAILY_URL = (
+    "https://stock.finance.sina.com.cn/usstock/api/jsonp.php/var/"
+    "US_MinKService.getDailyK?symbol=QQQ"
+)
+# JSONP var([{d,o,h,l,c,v,a}, ...]) full history; tail holds recent closes.
+SINA_QUOTES_URL = "https://hq.sinajs.cn/list=gb_qqq,fx_susdcny,hf_NQ"
+# gb_qqq: 1=latest price, 2=change %, 26=prev close (640.57/632.60-1
+# reproduced the 1.26% change field). fx_susdcny: 1=bid now, 2=ask,
+# 3=prev close (verified: mid field8 - field3 = change field11, and
+# field11/field3 = change% field10; field5 is the open, not prev close).
+# hf_NQ: 0=futures latest, 7=prev settle.
 
 
 def secid(code: str) -> str:
@@ -179,29 +211,221 @@ def fetch_any(codes: list[str], source: str = "auto", timeout: float = 10.0) -> 
         return fetch_tencent(codes, timeout)
 
 
-def render_table(quotes: list[Quote], alert_pct: float | None) -> str:
+@dataclass
+class Theoretical:
+    """Fair-value estimate for one fund; fields stay None when unknown."""
+
+    nav: float | None = None
+    nav_date: str | None = None
+    fair_value: float | None = None
+
+    def premium_pct(self, price: float | None) -> float | None:
+        if not price or not self.fair_value:
+            return None
+        return (price / self.fair_value - 1.0) * 100.0
+
+
+@dataclass
+class MarketContext:
+    """Shared inputs for the theoretical estimate, fetched once per run."""
+
+    qqq_latest: float | None = None
+    fx_now: float | None = None
+    fx_prev_close: float | None = None
+    nq_latest: float | None = None
+    nq_prev_settle: float | None = None
+    qqq_closes: list[tuple[str, float]] | None = None  # (date, close), ascending
+
+    @property
+    def nq_change_pct(self) -> float | None:
+        if not self.nq_latest or not self.nq_prev_settle:
+            return None
+        return (self.nq_latest / self.nq_prev_settle - 1.0) * 100.0
+
+
+def fair_value(
+    nav: float,
+    qqq_latest: float,
+    qqq_close_on_nav_date: float,
+    fx_now: float,
+    fx_prev_close: float,
+) -> float:
+    """NAV adjusted for underlying + FX movement since the NAV date."""
+    for value in (nav, qqq_latest, qqq_close_on_nav_date, fx_now, fx_prev_close):
+        if value <= 0:
+            raise ValueError("fair-value inputs must be positive")
+    return nav * (qqq_latest / qqq_close_on_nav_date) * (fx_now / fx_prev_close)
+
+
+def close_on_or_before(
+    closes: list[tuple[str, float]], date: str
+) -> float | None:
+    """Close on `date`, or the last trading day before it (NAV dates can
+    fall on US holidays/weekends). `closes` must be date-ascending."""
+    result = None
+    for day, close in closes:
+        if day > date:
+            break
+        result = close
+    return result
+
+
+def parse_nav(payload: dict) -> tuple[str, float] | None:
+    rows = ((payload.get("Data") or {}).get("LSJZList")) or []
+    if not rows:
+        return None
+    nav = _as_float(rows[0].get("DWJZ"))
+    date = rows[0].get("FSRQ")
+    if nav is None or not date:
+        return None
+    return str(date), nav
+
+
+def parse_qqq_daily(text: str) -> list[tuple[str, float]]:
+    start, end = text.find("(["), text.rfind("])")
+    if start < 0 or end < 0:
+        return []
+    rows = json.loads(text[start + 1 : end + 1])
+    closes = []
+    for row in rows:
+        close = _as_float(row.get("c"))
+        if row.get("d") and close is not None:
+            closes.append((str(row["d"]), close))
+    return closes
+
+
+def parse_sina_quotes(text: str) -> MarketContext:
+    ctx = MarketContext()
+    for line in text.strip().splitlines():
+        if '"' not in line:
+            continue
+        fields = line.split('"')[1].split(",")
+        if line.startswith("var hq_str_gb_qqq=") and len(fields) > 26:
+            ctx.qqq_latest = _as_float(fields[1])
+        elif line.startswith("var hq_str_fx_susdcny=") and len(fields) > 3:
+            ctx.fx_now = _as_float(fields[1])  # bid
+            ctx.fx_prev_close = _as_float(fields[3])
+        elif line.startswith("var hq_str_hf_NQ=") and len(fields) > 7:
+            ctx.nq_latest = _as_float(fields[0])
+            ctx.nq_prev_settle = _as_float(fields[7])
+    return ctx
+
+
+def _get(url: str, referer: str, encoding: str, timeout: float) -> str:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (ndx-etf-premium)", "Referer": referer},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode(encoding, errors="replace")
+
+
+def fetch_market_context(timeout: float = 10.0) -> MarketContext:
+    """QQQ latest/history + USDCNY + NQ futures; each leg may fail alone."""
+    ctx = MarketContext()
+    try:
+        ctx = parse_sina_quotes(
+            _get(SINA_QUOTES_URL, "https://finance.sina.com.cn", "gbk", timeout)
+        )
+    except Exception:
+        pass
+    try:
+        ctx.qqq_closes = parse_qqq_daily(
+            _get(QQQ_DAILY_URL, "https://finance.sina.com.cn", "utf-8", timeout)
+        ) or None
+    except Exception:
+        pass
+    return ctx
+
+
+def fetch_nav(code: str, timeout: float = 10.0) -> tuple[str, float] | None:
+    text = _get(NAV_URL.format(code=code), "https://fundf10.eastmoney.com/", "utf-8", timeout)
+    return parse_nav(json.loads(text))
+
+
+def theoretical_for(
+    codes: list[str], ctx: MarketContext, timeout: float = 10.0
+) -> dict[str, Theoretical]:
+    """Per-fund estimate; a failed NAV fetch yields n/a for that fund only."""
+    result: dict[str, Theoretical] = {}
+    for code in codes:
+        entry = Theoretical()
+        try:
+            found = fetch_nav(code, timeout)
+        except Exception:
+            found = None
+        if found:
+            entry.nav_date, entry.nav = found
+            base = (
+                close_on_or_before(ctx.qqq_closes, entry.nav_date)
+                if ctx.qqq_closes
+                else None
+            )
+            if base and ctx.qqq_latest and ctx.fx_now and ctx.fx_prev_close:
+                try:
+                    entry.fair_value = fair_value(
+                        entry.nav, ctx.qqq_latest, base, ctx.fx_now, ctx.fx_prev_close
+                    )
+                except ValueError:
+                    pass
+        result[code] = entry
+    return result
+
+
+def render_table(
+    quotes: list[Quote],
+    alert_pct: float | None,
+    theoretical: dict[str, Theoretical] | None = None,
+    ctx: MarketContext | None = None,
+) -> str:
     rows = sorted(
         quotes,
         key=lambda q: (q.premium_pct is None, q.premium_pct or 0.0),
     )
-    lines = [
-        f"{'代码':<8}{'名称':<22}{'现价':>8}{'涨跌%':>9}{'IOPV':>9}{'溢价%':>9}",
-        "-" * 65,
-    ]
+    header = f"{'代码':<8}{'名称':<22}{'现价':>8}{'涨跌%':>9}{'IOPV':>9}{'溢价%':>9}"
+    width = 65
+    if theoretical is not None:
+        header += f"{'NAV(日期)':>14}{'理论净值':>10}{'理论溢价%':>11}"
+        width = 100
+    lines = [header, "-" * width]
     for q in rows:
         flag = ""
         if alert_pct is not None and q.premium_pct is not None and q.premium_pct >= alert_pct:
             flag = "  ⚠ 高溢价"
-        lines.append(
+        line = (
             f"{q.code:<8}{q.name:<20}"
             f"{_fmt(q.price):>8}{_fmt(q.change_pct):>9}"
-            f"{_fmt(q.iopv):>9}{_fmt(q.premium_pct):>9}{flag}"
+            f"{_fmt(q.iopv):>9}{_fmt(q.premium_pct):>9}"
         )
+        if theoretical is not None:
+            entry = theoretical.get(q.code) or Theoretical()
+            nav = (
+                f"{entry.nav:.4f}({entry.nav_date[5:]})"
+                if entry.nav is not None and entry.nav_date
+                else "n/a"
+            )
+            fair = _fmt(entry.fair_value) if entry.fair_value else "n/a"
+            theo = entry.premium_pct(q.price)
+            line += f"{nav:>14}{fair:>10}{(_fmt(theo) if theo is not None else 'n/a'):>11}"
+        lines.append(line + flag)
     known = [q.premium_pct for q in quotes if q.premium_pct is not None]
     if known:
-        lines.append("-" * 65)
+        lines.append("-" * width)
         lines.append(f"平均溢价 {sum(known) / len(known):.2f}%  (n={len(known)})")
+    if theoretical is not None and ctx is not None:
+        lines.append(_context_line(ctx))
     return "\n".join(lines)
+
+
+def _context_line(ctx: MarketContext) -> str:
+    parts = []
+    if ctx.qqq_latest:
+        parts.append(f"QQQ {ctx.qqq_latest:.2f}")
+    if ctx.fx_now:
+        parts.append(f"USDCNY {ctx.fx_now:.4f}")
+    if ctx.nq_change_pct is not None:
+        parts.append(f"NQ期货 {ctx.nq_latest:.0f} ({ctx.nq_change_pct:+.2f}% vs 昨结算)")
+    return "理论溢价口径: " + (" · ".join(parts) if parts else "数据源不可用")
 
 
 def _fmt(value: float | None) -> str:
@@ -219,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "eastmoney", "tencent"],
         default="auto",
         help="数据源：auto 东财失败时自动切腾讯（默认）",
+    )
+    parser.add_argument(
+        "--theoretical",
+        action="store_true",
+        help="同时估算理论溢价（最新净值按 QQQ 与汇率变动调整）",
     )
     args = parser.parse_args(argv)
 
@@ -238,26 +467,35 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(args.watch)
             continue
 
+        theoretical = ctx = None
+        if args.theoretical:
+            ctx = fetch_market_context()
+            theoretical = theoretical_for([q.code for q in quotes], ctx)
+
         if args.json:
-            print(
-                json.dumps(
-                    [
-                        {
-                            "code": q.code,
-                            "name": q.name,
-                            "price": q.price,
-                            "change_pct": q.change_pct,
-                            "iopv": q.iopv,
-                            "premium_pct": q.premium_pct,
-                        }
-                        for q in quotes
-                    ],
-                    ensure_ascii=False,
-                )
-            )
+            rows = []
+            for q in quotes:
+                row = {
+                    "code": q.code,
+                    "name": q.name,
+                    "price": q.price,
+                    "change_pct": q.change_pct,
+                    "iopv": q.iopv,
+                    "premium_pct": q.premium_pct,
+                }
+                if theoretical is not None:
+                    entry = theoretical.get(q.code) or Theoretical()
+                    row.update(
+                        nav=entry.nav,
+                        nav_date=entry.nav_date,
+                        fair_value=entry.fair_value,
+                        theoretical_premium_pct=entry.premium_pct(q.price),
+                    )
+                rows.append(row)
+            print(json.dumps(rows, ensure_ascii=False))
         else:
             print(time.strftime("%Y-%m-%d %H:%M:%S"))
-            print(render_table(quotes, args.alert))
+            print(render_table(quotes, args.alert, theoretical, ctx))
 
         if not args.watch:
             return 0
