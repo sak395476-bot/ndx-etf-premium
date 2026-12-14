@@ -46,6 +46,8 @@ import sys
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, time as dt_time
+from zoneinfo import ZoneInfo
 
 # Default watchlist: Nasdaq-100 / Nasdaq-tech ETFs listed in mainland China.
 # secid market prefix: 1 = Shanghai, 0 = Shenzhen.
@@ -90,10 +92,13 @@ QQQ_DAILY_URL = (
 # JSONP var([{d,o,h,l,c,v,a}, ...]) full history; tail holds recent closes.
 SINA_QUOTES_URL = "https://hq.sinajs.cn/list=gb_qqq,fx_susdcny,hf_NQ"
 # gb_qqq: 1=latest price, 2=change %, 26=prev close (640.57/632.60-1
-# reproduced the 1.26% change field). fx_susdcny: 1=bid now, 2=ask,
-# 3=prev close (verified: mid field8 - field3 = change field11, and
-# field11/field3 = change% field10; field5 is the open, not prev close).
-# hf_NQ: 0=futures latest, 7=prev settle.
+# reproduced the 1.26% change field); extended hours: 21=extended
+# price, 22=extended change % vs field1, 23=extended change amount,
+# 24=extended timestamp ('Dec 14 08:02AM EST'), 25=regular-session
+# timestamp. fx_susdcny: 1=bid now, 2=ask, 3=prev close (verified:
+# mid field8 - field3 = change field11, and field11/field3 = change%
+# field10; field5 is the open, not prev close).
+# hf_NQ: 0=futures latest, 8=prev settle.
 
 
 def secid(code: str) -> str:
@@ -225,22 +230,98 @@ class Theoretical:
         return (price / self.fair_value - 1.0) * 100.0
 
 
+ET = ZoneInfo("America/New_York")
+
+# US session -> Chinese label shown in the context line.
+SESSION_LABELS = {
+    "premarket": "盘前",
+    "regular": "盘中",
+    "afterhours": "盘后",
+    "overnight": "夜盘·期货参照",
+}
+
+
+def qqq_session(now_et: datetime) -> str:
+    """US equity session for an America/New_York datetime.
+
+    premarket 04:00-09:30, regular 09:30-16:00, afterhours
+    16:00-20:00 ET; overnight/weekend otherwise. Pure function so
+    boundaries and DST conversion are unit-testable.
+    """
+    if now_et.weekday() >= 5:
+        return "overnight"
+    t = now_et.timetz().replace(tzinfo=None)
+    if dt_time(4, 0) <= t < dt_time(9, 30):
+        return "premarket"
+    if dt_time(9, 30) <= t < dt_time(16, 0):
+        return "regular"
+    if dt_time(16, 0) <= t < dt_time(20, 0):
+        return "afterhours"
+    return "overnight"
+
+
+def extended_is_today(timestamp: str | None, today_et: datetime) -> bool:
+    """True when a Sina extended-hours timestamp ('Dec 14 08:02AM EST')
+    falls on today's ET date. The string carries no year, so month/day
+    is all that can be checked; unparseable stamps count as stale."""
+    if not timestamp:
+        return False
+    parts = timestamp.split()
+    if len(parts) < 2:
+        return False
+    try:
+        parsed = datetime.strptime(f"{parts[0]} {parts[1]}", "%b %d")
+    except ValueError:
+        return False
+    return (parsed.month, parsed.day) == (today_et.month, today_et.day)
+
+
 @dataclass
 class MarketContext:
     """Shared inputs for the theoretical estimate, fetched once per run."""
 
     qqq_latest: float | None = None
+    qqq_extended_price: float | None = None
+    qqq_extended_change_pct: float | None = None
+    qqq_extended_time: str | None = None
     fx_now: float | None = None
     fx_prev_close: float | None = None
     nq_latest: float | None = None
     nq_prev_settle: float | None = None
     qqq_closes: list[tuple[str, float]] | None = None  # (date, close), ascending
+    # Filled by resolve(): which QQQ price the fair value actually uses.
+    session: str | None = None
+    qqq_price_used: float | None = None
+    used_extended: bool = False
 
     @property
     def nq_change_pct(self) -> float | None:
         if not self.nq_latest or not self.nq_prev_settle:
             return None
         return (self.nq_latest / self.nq_prev_settle - 1.0) * 100.0
+
+    def resolve(self, now_et: datetime | None = None) -> None:
+        """Pick the QQQ price for the fair-value estimate.
+
+        During premarket/afterhours the regular print (field1) is the
+        last regular close, so prefer today's extended-hours price
+        (field21) when present. During regular hours field1 is live.
+        Overnight/weekend there is no fresh QQQ print at all: keep the
+        last price and let the NQ futures line carry the overnight
+        move as context (folding futures into fair value would mix a
+        futures basis into a NAV estimate).
+        """
+        now_et = now_et or datetime.now(ET)
+        self.session = qqq_session(now_et)
+        self.qqq_price_used = self.qqq_latest
+        self.used_extended = False
+        if (
+            self.session in ("premarket", "afterhours")
+            and self.qqq_extended_price
+            and extended_is_today(self.qqq_extended_time, now_et)
+        ):
+            self.qqq_price_used = self.qqq_extended_price
+            self.used_extended = True
 
 
 def fair_value(
@@ -302,12 +383,16 @@ def parse_sina_quotes(text: str) -> MarketContext:
         fields = line.split('"')[1].split(",")
         if line.startswith("var hq_str_gb_qqq=") and len(fields) > 26:
             ctx.qqq_latest = _as_float(fields[1])
+            # Extended-hours fields are empty/zero during regular hours.
+            ctx.qqq_extended_price = _as_float(fields[21]) or None
+            ctx.qqq_extended_change_pct = _as_float(fields[22])
+            ctx.qqq_extended_time = fields[24].strip() or None
         elif line.startswith("var hq_str_fx_susdcny=") and len(fields) > 3:
             ctx.fx_now = _as_float(fields[1])  # bid
             ctx.fx_prev_close = _as_float(fields[3])
-        elif line.startswith("var hq_str_hf_NQ=") and len(fields) > 7:
+        elif line.startswith("var hq_str_hf_NQ=") and len(fields) > 8:
             ctx.nq_latest = _as_float(fields[0])
-            ctx.nq_prev_settle = _as_float(fields[7])
+            ctx.nq_prev_settle = _as_float(fields[8])
     return ctx
 
 
@@ -335,6 +420,7 @@ def fetch_market_context(timeout: float = 10.0) -> MarketContext:
         ) or None
     except Exception:
         pass
+    ctx.resolve()
     return ctx
 
 
@@ -361,10 +447,11 @@ def theoretical_for(
                 if ctx.qqq_closes
                 else None
             )
-            if base and ctx.qqq_latest and ctx.fx_now and ctx.fx_prev_close:
+            qqq_price = ctx.qqq_price_used or ctx.qqq_latest
+            if base and qqq_price and ctx.fx_now and ctx.fx_prev_close:
                 try:
                     entry.fair_value = fair_value(
-                        entry.nav, ctx.qqq_latest, base, ctx.fx_now, ctx.fx_prev_close
+                        entry.nav, qqq_price, base, ctx.fx_now, ctx.fx_prev_close
                     )
                 except ValueError:
                     pass
@@ -419,8 +506,16 @@ def render_table(
 
 def _context_line(ctx: MarketContext) -> str:
     parts = []
-    if ctx.qqq_latest:
-        parts.append(f"QQQ {ctx.qqq_latest:.2f}")
+    qqq_price = ctx.qqq_price_used or ctx.qqq_latest
+    if qqq_price:
+        label = SESSION_LABELS.get(ctx.session or "", "")
+        text = f"QQQ {qqq_price:.2f}"
+        if label:
+            text += f"（{label}"
+            if ctx.used_extended and ctx.qqq_extended_change_pct is not None:
+                text += f" {ctx.qqq_extended_change_pct:+.2f}%"
+            text += ")"
+        parts.append(text)
     if ctx.fx_now:
         parts.append(f"USDCNY {ctx.fx_now:.4f}")
     if ctx.nq_change_pct is not None:
@@ -490,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
                         nav_date=entry.nav_date,
                         fair_value=entry.fair_value,
                         theoretical_premium_pct=entry.premium_pct(q.price),
+                        qqq_session=ctx.session if ctx else None,
+                        qqq_price_used=ctx.qqq_price_used if ctx else None,
+                        qqq_extended_change_pct=(
+                            ctx.qqq_extended_change_pct if ctx else None
+                        ),
                     )
                 rows.append(row)
             print(json.dumps(rows, ensure_ascii=False))

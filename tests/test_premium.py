@@ -1,13 +1,18 @@
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ndx_premium import (
+    ET,
+    MarketContext,
     Quote,
     Theoretical,
     close_on_or_before,
+    extended_is_today,
     fair_value,
     parse_nav,
     parse_qqq_daily,
@@ -15,6 +20,7 @@ from ndx_premium import (
     parse_sina_quotes,
     parse_tencent,
     premium_pct,
+    qqq_session,
     secid,
     tencent_symbol,
 )
@@ -110,11 +116,15 @@ class TestTheoretical(unittest.TestCase):
         self.assertEqual(parse_qqq_daily("garbage"), [])
 
     def test_parse_sina_quotes(self):
-        # Trimmed from a live sample on 2026-12-14 evening.
-        gb = ["纳百ETF", "640.5700", "1.26"] + ["0"] * 23 + ["632.6000"]
+        # Live sample 2026-12-14 21:02 CST (08:02 EST, premarket):
+        # gb_qqq extended fields 21-24, hf_NQ prev settle is field 8.
+        gb = ["纳百ETF", "640.5700", "1.26"] + ["0"] * 18 + [
+            "641.3851", "0.13", "0.82", "Dec 14 08:02AM EST",
+            "Dec 11 04:00PM EST", "632.6000",
+        ]
         fx = ["20:24:52", "6.6922000000", "6.6929000000", "6.6829000000"]
         nq = ["26336.350", "", "26345.000", "26346.750", "26560.000",
-              "26247.250", "20:25:57", "26322.500"]
+              "26247.250", "20:25:57", "26322.500", "26472.000"]
         text = "\n".join(
             [
                 'var hq_str_gb_qqq="' + ",".join(gb) + '";',
@@ -124,9 +134,103 @@ class TestTheoretical(unittest.TestCase):
         )
         ctx = parse_sina_quotes(text)
         self.assertAlmostEqual(ctx.qqq_latest, 640.57)
+        self.assertAlmostEqual(ctx.qqq_extended_price, 641.3851)
+        self.assertAlmostEqual(ctx.qqq_extended_change_pct, 0.13)
+        self.assertEqual(ctx.qqq_extended_time, "Dec 14 08:02AM EST")
         self.assertAlmostEqual(ctx.fx_now, 6.6922)
         self.assertAlmostEqual(ctx.fx_prev_close, 6.6829)
-        self.assertAlmostEqual(ctx.nq_change_pct, (26336.35 / 26322.5 - 1) * 100)
+        self.assertAlmostEqual(ctx.nq_change_pct, (26336.35 / 26472.0 - 1) * 100)
+
+    def test_parse_sina_quotes_no_extended(self):
+        # Regular hours: extended fields empty/zero must not crash.
+        gb = ["纳百ETF", "640.5700", "1.26"] + ["0"] * 18 + [
+            "", "0.00", "0.00", "", "Dec 14 11:00AM EST", "632.6000",
+        ]
+        ctx = parse_sina_quotes('var hq_str_gb_qqq="' + ",".join(gb) + '";')
+        self.assertAlmostEqual(ctx.qqq_latest, 640.57)
+        self.assertIsNone(ctx.qqq_extended_price)
+        self.assertIsNone(ctx.qqq_extended_time)
+
+
+class TestSession(unittest.TestCase):
+    def et(self, *args):
+        return datetime(*args, tzinfo=ET)
+
+    def test_session_boundaries(self):
+        # 2026-12-14 is a Monday.
+        cases = [
+            ((2026, 12, 14, 3, 59), "overnight"),
+            ((2026, 12, 14, 4, 0), "premarket"),
+            ((2026, 12, 14, 9, 29), "premarket"),
+            ((2026, 12, 14, 9, 30), "regular"),
+            ((2026, 12, 14, 15, 59), "regular"),
+            ((2026, 12, 14, 16, 0), "afterhours"),
+            ((2026, 12, 14, 19, 59), "afterhours"),
+            ((2026, 12, 14, 20, 0), "overnight"),
+            ((2026, 12, 12, 10, 0), "overnight"),  # Saturday
+            ((2026, 12, 13, 10, 0), "overnight"),  # Sunday
+        ]
+        for args, expected in cases:
+            self.assertEqual(qqq_session(self.et(*args)), expected, args)
+
+    def test_session_dst_aware_from_utc(self):
+        # Winter (EST, UTC-5): 14:30 UTC = 09:30 ET, regular open.
+        winter = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc).astimezone(ET)
+        self.assertEqual(qqq_session(winter), "regular")
+        # Summer (EDT, UTC-4): 13:30 UTC = 09:30 ET, regular open;
+        # the same UTC clock in winter would still be premarket.
+        summer = datetime(2026, 7, 13, 13, 30, tzinfo=timezone.utc).astimezone(ET)
+        self.assertEqual(qqq_session(summer), "regular")
+        self.assertEqual(
+            qqq_session(datetime(2026, 12, 14, 13, 30, tzinfo=timezone.utc).astimezone(ET)),
+            "premarket",
+        )
+
+    def test_extended_is_today(self):
+        today = self.et(2026, 12, 14, 8, 2)
+        self.assertTrue(extended_is_today("Dec 14 08:02AM EST", today))
+        self.assertFalse(extended_is_today("Dec 11 07:59PM EST", today))
+        self.assertFalse(extended_is_today(None, today))
+        self.assertFalse(extended_is_today("garbage", today))
+
+    def _ctx(self, **kw):
+        base = dict(
+            qqq_latest=640.57,
+            qqq_extended_price=641.3851,
+            qqq_extended_change_pct=0.13,
+            qqq_extended_time="Dec 14 08:02AM EST",
+        )
+        base.update(kw)
+        return MarketContext(**base)
+
+    def test_price_selection_premarket_uses_extended(self):
+        ctx = self._ctx()
+        ctx.resolve(self.et(2026, 12, 14, 8, 2))
+        self.assertEqual(ctx.session, "premarket")
+        self.assertAlmostEqual(ctx.qqq_price_used, 641.3851)
+        self.assertTrue(ctx.used_extended)
+
+    def test_price_selection_afterhours_uses_extended(self):
+        ctx = self._ctx(qqq_extended_time="Dec 14 05:30PM EST")
+        ctx.resolve(self.et(2026, 12, 14, 17, 30))
+        self.assertEqual(ctx.session, "afterhours")
+        self.assertAlmostEqual(ctx.qqq_price_used, 641.3851)
+
+    def test_price_selection_stale_extended_ignored(self):
+        ctx = self._ctx(qqq_extended_time="Dec 11 07:59PM EST")
+        ctx.resolve(self.et(2026, 12, 14, 8, 2))
+        self.assertAlmostEqual(ctx.qqq_price_used, 640.57)
+        self.assertFalse(ctx.used_extended)
+
+    def test_price_selection_regular_and_overnight_keep_latest(self):
+        ctx = self._ctx()
+        ctx.resolve(self.et(2026, 12, 14, 11, 0))
+        self.assertEqual(ctx.session, "regular")
+        self.assertAlmostEqual(ctx.qqq_price_used, 640.57)
+        ctx.resolve(self.et(2026, 12, 14, 22, 0))
+        self.assertEqual(ctx.session, "overnight")
+        self.assertAlmostEqual(ctx.qqq_price_used, 640.57)
+        self.assertFalse(ctx.used_extended)
 
     def test_theoretical_premium_none_when_unknown(self):
         self.assertIsNone(Theoretical().premium_pct(2.0))

@@ -31,7 +31,9 @@ IOPV 在美股休市时段基本停留在上一交易日口径，QDII 基金净�
 理论溢价 = 现价 / 理论净值 − 1
 ```
 
-表格会多出 `NAV(日期)`、`理论净值`、`理论溢价%` 三列，底部附 QQQ / USDCNY / 纳指期货（NQ，相对昨结算）作为隔夜行情参照；`--json` 同步输出 `nav`、`nav_date`、`fair_value`、`theoretical_premium_pct` 字段。单只基金净值取不到时该行显示 `n/a`，不影响其他行。
+表格会多出 `NAV(日期)`、`理论净值`、`理论溢价%` 三列，底部附 QQQ / USDCNY / 纳指期货（NQ，相对昨结算）作为隔夜行情参照；`--json` 同步输出 `nav`、`nav_date`、`fair_value`、`theoretical_premium_pct`、`qqq_session`、`qqq_price_used`、`qqq_extended_change_pct` 字段。单只基金净值取不到时该行显示 `n/a`，不影响其他行。
+
+QQQ 价格按美东时段选价（底部口径行会标注）：盘前（04:00–09:30 ET）/盘后（16:00–20:00 ET）优先用当日盘前盘后价，如 `QQQ 641.39（盘前 +0.13%)`；盘中用实时价；夜盘/周末没有新鲜 QQQ 报价，保留上一价格、隔夜变动看 NQ 期货参照行（不把期货基差折进理论净值）。
 
 数据来源：净值取东方财富基金接口（api.fund.eastmoney.com，各基金净值日期可能不同）；QQQ 日收盘、QQQ 最新价、USDCNY、NQ 期货取新浪行情（hq.sinajs.cn / stock.finance.sina.com.cn）。
 
@@ -39,10 +41,10 @@ IOPV 在美股休市时段基本停留在上一交易日口径，QDII 基金净�
 
 - 用 QQQ 代理纳斯达克100 指数，与各基金实际持仓（纳指科技、生物科技等主题基金尤其）存在跟踪偏差；
 - 汇率用在岸 USDCNY 买入价与昨收之比，是近似口径，基金实际估值汇率（中间价/离岸）可能不同；
-- QQQ 最新价在美股盘前/盘后可能不更新，此时隔夜变动主要靠底部 NQ 期货参照，理论净值会低估隔夜涨幅；
+- 美股夜盘（20:00–04:00 ET）/周末 QQQ 无新鲜报价，理论净值停留在上一价格口径，隔夜变动主要靠底部 NQ 期货参照，理论净值会低估隔夜涨幅；盘前/盘后价流动性薄，可能与开盘价有偏差；
 - 净值本身滞后且含申赎、费用等因素，理论净值只是估算，不构成投资建议。
 
-Theoretical premium (`--theoretical`): rolls the latest published NAV forward by QQQ and USDCNY moves since the NAV date to estimate fair value, since QDII NAVs lag 1–2 US sessions and IOPV is stale while the US market is closed. QQQ is only a proxy for the index, the FX leg uses onshore bid vs. prev close, and the QQQ print may be stale pre/post-market (NQ futures change is shown as context). Estimate only, not investment advice.
+Theoretical premium (`--theoretical`): rolls the latest published NAV forward by QQQ and USDCNY moves since the NAV date to estimate fair value, since QDII NAVs lag 1–2 US sessions and IOPV is stale while the US market is closed. The QQQ price is session-aware (America/New_York): premarket (04:00–09:30 ET) and after-hours (16:00–20:00 ET) use today's extended-hours print when available, regular hours use the live print, and overnight/weekend keeps the last print with the NQ futures change shown as context (futures basis is not folded into fair value). QQQ is only a proxy for the index and the FX leg uses onshore bid vs. prev close. Estimate only, not investment advice.
 
 输出示例（示意）：
 
